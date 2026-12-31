@@ -1,7 +1,7 @@
 // ZiJiuShenQi (自救神器) — customizable hardware-key trigger for
 // ElleKit Safe Mode. Default: hold Volume Up + Volume Down together
 // for 5 seconds. Settings (system Settings > 自救神器): on/off,
-// hold-combination (lock / volume up / volume down) + seconds, or
+// hold-combination (volume up / volume down) + seconds, or
 // repeat-press one key N times within the seconds window.
 //
 // Derived from the user-supplied 音量键安全模式 1.5.0 source (see
@@ -68,7 +68,6 @@
 // (same values ScrollshotCC uses on device).
 static const long long kZJVolumeUpType = 102;
 static const long long kZJVolumeDownType = 103;
-static const long long kZJLockType = 104; // side/lock button (101=home)
 static const NSTimeInterval kZJStartupGraceSeconds = 10.0;
 static const NSTimeInterval kZJCooldownSeconds = 180.0;
 static const NSTimeInterval kZJStuckKeySeconds = 12.0;
@@ -77,13 +76,12 @@ static const char *kZJCooldownPath = "/var/mobile/.zijiushenqi-cooldown";
 
 static BOOL gUpHeld = NO;
 static BOOL gDownHeld = NO;
-static BOOL gLockHeld = NO;
 // Live settings (defaults = hold vol+ & vol- for 5 s)
 static BOOL gEnabled = YES;
 static NSInteger gMode = 0; // 0=hold, 1=repeat
-static BOOL gHoldLock = NO, gHoldUp = YES, gHoldDown = YES;
+static BOOL gHoldUp = YES, gHoldDown = YES;
 static NSTimeInterval gSeconds = 5.0;
-static NSInteger gRepeatKey = 0; // 0=lock 1=up 2=down
+static NSInteger gRepeatKey = 1; // 1=up 2=down (legacy 0=lock -> up)
 static NSInteger gRepeatCount = 5;
 static NSInteger gPressCount = 0;
 static NSTimeInterval gPressWindowStart = 0;
@@ -94,22 +92,23 @@ static NSTimeInterval gCooldownUntil = 0;
 static NSUInteger gHoldGeneration = 0;
 static NSUInteger gUpGeneration = 0;
 static NSUInteger gDownGeneration = 0;
-static NSUInteger gLockGeneration = 0;
 
 static void ZJLoadSettings(void) {
     NSDictionary *p = ZJLoadPrefs();
     if (p[kZJEnabledKey]) gEnabled = [p[kZJEnabledKey] boolValue];
     if (p[kZJModeKey]) gMode = [p[kZJModeKey] integerValue] == 1 ? 1 : 0;
-    if (p[kZJHoldLockKey]) gHoldLock = [p[kZJHoldLockKey] boolValue];
     if (p[kZJHoldUpKey]) gHoldUp = [p[kZJHoldUpKey] boolValue];
     if (p[kZJHoldDownKey]) gHoldDown = [p[kZJHoldDownKey] boolValue];
-    if (!gHoldLock && !gHoldUp && !gHoldDown) { gHoldUp = YES; gHoldDown = YES; }
+    if (!gHoldUp && !gHoldDown) { gHoldUp = YES; gHoldDown = YES; }
     if (p[kZJSecondsKey]) gSeconds = MIN(10.0, MAX(1.0, [p[kZJSecondsKey] doubleValue]));
-    if (p[kZJRepeatKeyKey]) gRepeatKey = MIN(2, MAX(0, [p[kZJRepeatKeyKey] integerValue]));
+    if (p[kZJRepeatKeyKey]) {
+        // Legacy 0 was the removed lock key; migrate it to volume up.
+        gRepeatKey = [p[kZJRepeatKeyKey] integerValue] == 2 ? 2 : 1;
+    }
     if (p[kZJRepeatCountKey]) gRepeatCount = MIN(10, MAX(2, [p[kZJRepeatCountKey] integerValue]));
     gPressCount = 0;
-    NSLog(@"[ZiJiuShenQi] settings enabled=%d mode=%ld hold(lock=%d up=%d down=%d) seconds=%.1f repeat(key=%ld count=%ld)",
-          gEnabled, (long)gMode, gHoldLock, gHoldUp, gHoldDown, gSeconds,
+    NSLog(@"[ZiJiuShenQi] settings enabled=%d mode=%ld hold(up=%d down=%d) seconds=%.1f repeat(key=%ld count=%ld)",
+          gEnabled, (long)gMode, gHoldUp, gHoldDown, gSeconds,
           (long)gRepeatKey, (long)gRepeatCount);
 }
 
@@ -179,7 +178,7 @@ static void ZJEnterSafeMode(void) {
 // the second key again restarts the full 5 s from that moment.
 static void ZJMaybeArm(void) {
     if (gArmed || gTriggered) return;
-    if (gUpHeld || gDownHeld || gLockHeld) return;
+    if (gUpHeld || gDownHeld) return;
     if ([NSDate timeIntervalSinceReferenceDate] - gLoadTime <
         kZJStartupGraceSeconds) return;
     gArmed = YES;
@@ -187,7 +186,6 @@ static void ZJMaybeArm(void) {
 }
 
 static BOOL ZJHoldComboSatisfied(void) {
-    if (gHoldLock && !gLockHeld) return NO;
     if (gHoldUp && !gUpHeld) return NO;
     if (gHoldDown && !gDownHeld) return NO;
     return YES;
@@ -227,9 +225,10 @@ static void ZJSettingsChanged(void) {
 // Repeat mode: count fresh presses of the chosen key; reaching the
 // count inside the seconds window triggers. Window expiry resets.
 static void ZJNotePress(long long type) {
-    if (!gEnabled || gMode != 1 || gTriggered || !gArmed) return;
-    long long want = gRepeatKey == 0 ? kZJLockType
-                   : gRepeatKey == 1 ? kZJVolumeUpType : kZJVolumeDownType;
+    if (!gEnabled || gMode != 1 || gTriggered) return;
+    if (!gArmed) ZJMaybeArm();
+    if (!gArmed) return;
+    long long want = gRepeatKey == 2 ? kZJVolumeDownType : kZJVolumeUpType;
     if (type != want) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (now < gCooldownUntil) return;
@@ -257,9 +256,6 @@ static void ZJKeyStateChanged(long long type, BOOL down) {
     } else if (type == kZJVolumeDownType) {
         slot = &gDownHeld;
         generationSlot = &gDownGeneration;
-    } else if (type == kZJLockType) {
-        slot = &gLockHeld;
-        generationSlot = &gLockGeneration;
     } else return;
     if (*slot == down) return;
     *slot = down;
@@ -293,8 +289,7 @@ static BOOL ZJPhysicalButtonHook(id self, SEL _cmd, id event) {
                 NSInteger pressType = ((NSInteger (*)(id, SEL))objc_msgSend)(
                     press, sel_registerName("type"));
                 if (pressType != kZJVolumeUpType &&
-                    pressType != kZJVolumeDownType &&
-                    pressType != kZJLockType) continue;
+                    pressType != kZJVolumeDownType) continue;
                 // Physical-button presses report force 0; phase carries
                 // began/changed/stationary (0/1/2) vs ended/cancelled
                 // (3/4). Only Began counts as down and only

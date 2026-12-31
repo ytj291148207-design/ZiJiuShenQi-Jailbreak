@@ -25,10 +25,9 @@
 
 - (void)setValue:(id)value forKey:(NSString *)key {
     _prefs[key] = value;
-    [_prefs writeToFile:kZJPrefsPath atomically:YES];
-    CFNotificationCenterPostNotification(
-        CFNotificationCenterGetDarwinNotifyCenter(),
-        (__bridge CFStringRef)kZJChangedNotification, NULL, NULL, YES);
+    // CFPreferences via cfprefsd: direct plist writes from inside
+    // Preferences.app are sandbox-blocked and failed silently.
+    ZJSavePref(key, value);
 }
 
 - (void)viewDidLoad {
@@ -48,7 +47,7 @@
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 5; }
 
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
-    return s == 2 ? 3 : s == 4 ? 2 : 1;
+    return s == 2 || s == 4 ? 2 : 1;
 }
 
 - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
@@ -80,16 +79,13 @@
 - (void)switchChanged:(UISwitch *)sw {
     NSString *key = sw.accessibilityIdentifier;
     // Hold combination must keep at least one key selected.
-    if (!sw.on && ([key isEqualToString:kZJHoldLockKey] ||
-                   [key isEqualToString:kZJHoldUpKey] ||
+    if (!sw.on && ([key isEqualToString:kZJHoldUpKey] ||
                    [key isEqualToString:kZJHoldDownKey])) {
-        BOOL lock = [[self valueForKey:kZJHoldLockKey default:@NO] boolValue];
         BOOL up = [[self valueForKey:kZJHoldUpKey default:@YES] boolValue];
         BOOL down = [[self valueForKey:kZJHoldDownKey default:@YES] boolValue];
-        if ([key isEqualToString:kZJHoldLockKey]) lock = NO;
         if ([key isEqualToString:kZJHoldUpKey]) up = NO;
         if ([key isEqualToString:kZJHoldDownKey]) down = NO;
-        if (!lock && !up && !down) { sw.on = YES; return; }
+        if (!up && !down) { sw.on = YES; return; }
     }
     [self setValue:@(sw.on) forKey:key];
 }
@@ -102,8 +98,13 @@
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     UISegmentedControl *seg =
         [[UISegmentedControl alloc] initWithItems:items];
-    seg.selectedSegmentIndex =
-        [[self valueForKey:key default:@(def)] integerValue];
+    NSInteger stored = [[self valueForKey:key default:@(def)] integerValue];
+    if ([key isEqualToString:kZJRepeatKeyKey]) {
+        // Stored 1=up 2=down (legacy 0=lock migrates to up);
+        // segment shows 音量加/音量减 at index 0/1.
+        stored = stored == 2 ? 1 : 0;
+    }
+    seg.selectedSegmentIndex = stored;
     seg.accessibilityIdentifier = key;
     [seg addTarget:self action:@selector(segmentChanged:)
         forControlEvents:UIControlEventValueChanged];
@@ -118,8 +119,11 @@
 }
 
 - (void)segmentChanged:(UISegmentedControl *)seg {
-    [self setValue:@(seg.selectedSegmentIndex)
-            forKey:seg.accessibilityIdentifier];
+    NSInteger value = seg.selectedSegmentIndex;
+    if ([seg.accessibilityIdentifier isEqualToString:kZJRepeatKeyKey]) {
+        value = value == 1 ? 2 : 1; // segment 0/1 -> stored up/down
+    }
+    [self setValue:@(value) forKey:seg.accessibilityIdentifier];
     [_table reloadData];
 }
 
@@ -177,8 +181,6 @@
                                  key:kZJModeKey default:0];
         case 2:
             if (ip.row == 0)
-                return [self switchCell:@"锁屏键" key:kZJHoldLockKey default:NO];
-            if (ip.row == 1)
                 return [self switchCell:@"音量加" key:kZJHoldUpKey default:YES];
             return [self switchCell:@"音量减" key:kZJHoldDownKey default:YES];
         case 3:
@@ -186,8 +188,8 @@
                             default:5 format:@"%.1f 秒"];
         default:
             if (ip.row == 0)
-                return [self segmentCell:@[@"锁屏键", @"音量加", @"音量减"]
-                                     key:kZJRepeatKeyKey default:0];
+                return [self segmentCell:@[@"音量加", @"音量减"]
+                                     key:kZJRepeatKeyKey default:1];
             return [self sliderCell:kZJRepeatCountKey min:2 max:10 step:1
                             default:5 format:@"%.0f 次"];
     }
