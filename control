@@ -1,0 +1,10 @@
+Package: com.ntonia.zijiushenqi
+Name: 自救神器
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 自定义按键触发安全模式拯救手机
+Maintainer: Ntonia
+Author: Ntonia
+Section: 工具
+Depends: firmware (>= 15.0), firmware (<< 17.4), mobilesubstrate
+Icon: https://raw.githubusercontent.com/Ntonia-ios/repo/main/icon/%E8%87%AA%E6%95%91%E7%A5%9E%E5%99%A8.png
