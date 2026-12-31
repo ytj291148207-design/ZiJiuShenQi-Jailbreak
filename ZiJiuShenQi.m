@@ -89,6 +89,7 @@ static NSInteger gRepeatCount = 5;
 static NSInteger gPressCount = 0;
 static NSTimeInterval gPressWindowStart = 0;
 static NSTimeInterval gLastCountedPress = 0;
+static NSTimeInterval gLastRepeatKeyRelease = 0;
 static BOOL gTriggered = NO;
 static NSUInteger gHoldGeneration = 0;
 static NSUInteger gUpGeneration = 0;
@@ -125,7 +126,9 @@ static void ZJLoadSettings(void) {
     if ([p[kZJRepeatCountKey] isKindOfClass:[NSNumber class]])
         gRepeatCount = MIN(10, MAX(2, [p[kZJRepeatCountKey] integerValue]));
     gPressCount = 0;
+    gPressWindowStart = 0;
     gLastCountedPress = 0;
+    gLastRepeatKeyRelease = 0;
     NSLog(@"[ZiJiuShenQi] settings enabled=%d mode=%ld hold(up=%d down=%d) seconds=%.1f repeat(key=%ld count=%ld)",
           gEnabled, (long)gMode, gHoldUp, gHoldDown, gSeconds,
           (long)gRepeatKey, (long)gRepeatCount);
@@ -199,11 +202,23 @@ static void ZJNotePress(long long type) {
     long long want = gRepeatKey == 2 ? kZJVolumeDownType : kZJVolumeUpType;
     if (type != want) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    // Belt and braces against duplicate down events for one
-    // physical press: two counted presses cannot be <120 ms apart
-    // (faster than a deliberate repeat press, slower than the
-    // duplicate-event burst from the two hook sources).
-    if (now - gLastCountedPress < 0.12) return;
+    // One physical press can still surface as two combined
+    // up->down transitions when the sources are out of step: one
+    // source reports the release before the other source's late
+    // down arrives, so the combined state drops and rises again
+    // for the same press (device report 2027-01-01: set to 5,
+    // triggered at 4 — the old 120 ms guard was too short to
+    // absorb the late event). Two guards, sized to a deliberate
+    // repeat rhythm of 2-3 presses/s (333 ms+ apart):
+    //   * counted presses are at least 280 ms apart;
+    //   * between counted presses the key must have been
+    //     combined-released for at least 90 ms (a late duplicate
+    //     down lands right after the early release, and volume
+    //     auto-repeat toggles have near-zero release dwell).
+    if (now - gLastCountedPress < 0.28) return;
+    if (gPressCount > 0 && now - gPressWindowStart <= gSeconds &&
+        gLastRepeatKeyRelease > 0 &&
+        now - gLastRepeatKeyRelease < 0.09) return;
     gLastCountedPress = now;
     if (gPressCount == 0 || now - gPressWindowStart > gSeconds) {
         gPressCount = 1;
@@ -242,7 +257,15 @@ static void ZJKeyStateChanged(long long type, BOOL down, ZJKeySource source) {
     else *physicalSlot = down;
     BOOL combinedAfter = *volumeSlot || *physicalSlot;
     if (combinedBefore == combinedAfter) return;
-    if (combinedAfter) ZJNotePress(type);
+    if (combinedAfter) {
+        ZJNotePress(type);
+    } else {
+        long long want = gRepeatKey == 2 ? kZJVolumeDownType
+                                         : kZJVolumeUpType;
+        if (type == want)
+            gLastRepeatKeyRelease =
+                [NSDate timeIntervalSinceReferenceDate];
+    }
     NSUInteger generation = ++(*generationSlot);
     if (combinedAfter) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
