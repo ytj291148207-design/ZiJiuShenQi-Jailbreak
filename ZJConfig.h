@@ -28,6 +28,10 @@ static NSString *const kZJRepeatKeyKey = @"repeatKey";      // 1=up 2=down (lega
 static NSString *const kZJRepeatCountKey = @"repeatCount";  // int 2-10, default 5
 
 __attribute__((unused)) static NSDictionary *ZJLoadPrefs(void) {
+    // Flush this process's CFPreferences cache first, so a Darwin
+    // change notification reload reads what the prefs bundle just
+    // saved instead of a stale cached snapshot.
+    CFPreferencesAppSynchronize((__bridge CFStringRef)kZJPrefsDomain);
     NSMutableDictionary *merged = [NSMutableDictionary dictionary];
     // Legacy direct-file values first (pre-CFPreferences builds),
     // CFPreferences values override them.

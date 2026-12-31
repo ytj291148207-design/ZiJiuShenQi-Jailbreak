@@ -23,28 +23,22 @@
 // cannot be written, fall back to raise(SIGABRT), which MobileSafety's
 // signal handler traps to enter Safe Mode itself.
 //
-// Anti-loop hardening (2026-12-28 device report: Exit Safe Mode kept
-// returning to Safe Mode on RootHide). ElleKit's Exit action deletes
-// the sentinel with try? (errors silently ignored) and exit(0)s; if
-// that deletion misses (e.g. RootHide path hiding/translation makes
-// MobileSafety delete a different path than the injector checks), or
-// if key state is replayed/stuck across the respring, the user loops.
-// Defences, all independent:
-//   * 10 s startup grace: key-down events right after SpringBoard
-//     load never start the countdown (covers the user still holding
-//     the keys from the trigger, and ElleKit's own volume-up-at-launch
-//     check window).
-//   * Re-arm only after BOTH keys have been seen released.
-//   * 180 s cooldown marker (/var/mobile/.zijiushenqi-cooldown)
-//     written at trigger time; a fresh SpringBoard inside the
-//     cooldown cannot trigger again.
-//   * If the sentinel still exists when this tweak loads (it should
-//     not be injected in Safe Mode at all), hooks are not installed
-//     for that session, and a stale sentinel left by our own trigger
-//     (>45 s old) is removed so the next respring is normal.
-//   * Physical-button state only follows Began/Ended/Cancelled
-//     phases, and a key "held" for >12 s is treated as stuck state
-//     and cleared (a real both-keys hold triggers at 5 s).
+// No cooldown, no startup grace, no arm gate (removed 2027-01-01:
+// device report "不要冷却，现在一个都触发不了" — the 180 s cooldown
+// marker, the 10 s grace/arm gate and the sentinel-present hook
+// block stacked into sessions where nothing could trigger).
+// Re-trigger protection that remains is structural only:
+//   * per-session latch: one trigger per SpringBoard session;
+//   * key state starts released in a fresh session, so keys still
+//     physically held across the respring produce no new key-down
+//     event and cannot re-trigger until released and pressed again;
+//   * a stale sentinel found at load is unlinked and hooks are
+//     installed anyway (being injected at all means this is not a
+//     Safe Mode session, so the sentinel can only be stale);
+//   * the old cooldown marker file is deleted at load.
+// Physical-button state only follows Began/Ended/Cancelled phases,
+// and a key "held" for >12 s is treated as stuck state and cleared
+// (a real both-keys hold triggers at 5 s).
 //
 // Normal volume behaviour is untouched: every event is always passed
 // to the original implementation.
@@ -68,11 +62,9 @@
 // (same values ScrollshotCC uses on device).
 static const long long kZJVolumeUpType = 102;
 static const long long kZJVolumeDownType = 103;
-static const NSTimeInterval kZJStartupGraceSeconds = 10.0;
-static const NSTimeInterval kZJCooldownSeconds = 180.0;
 static const NSTimeInterval kZJStuckKeySeconds = 12.0;
 static const char *kZJSentinelPath = "/var/mobile/.eksafemode";
-static const char *kZJCooldownPath = "/var/mobile/.zijiushenqi-cooldown";
+static const char *kZJLegacyCooldownPath = "/var/mobile/.zijiushenqi-cooldown";
 
 static BOOL gUpHeld = NO;
 static BOOL gDownHeld = NO;
@@ -86,26 +78,40 @@ static NSInteger gRepeatCount = 5;
 static NSInteger gPressCount = 0;
 static NSTimeInterval gPressWindowStart = 0;
 static BOOL gTriggered = NO;
-static BOOL gArmed = NO;
-static NSTimeInterval gLoadTime = 0;
-static NSTimeInterval gCooldownUntil = 0;
 static NSUInteger gHoldGeneration = 0;
 static NSUInteger gUpGeneration = 0;
 static NSUInteger gDownGeneration = 0;
 
 static void ZJLoadSettings(void) {
+    // Reset to defaults first: with no readable preferences the
+    // baseline (enabled, hold vol+ & vol- for 5 s) always applies,
+    // and a key deleted from prefs cannot leave a stale in-memory
+    // value behind. Only NSNumber values are accepted.
+    gEnabled = YES;
+    gMode = 0;
+    gHoldUp = YES;
+    gHoldDown = YES;
+    gSeconds = 5.0;
+    gRepeatKey = 1;
+    gRepeatCount = 5;
     NSDictionary *p = ZJLoadPrefs();
-    if (p[kZJEnabledKey]) gEnabled = [p[kZJEnabledKey] boolValue];
-    if (p[kZJModeKey]) gMode = [p[kZJModeKey] integerValue] == 1 ? 1 : 0;
-    if (p[kZJHoldUpKey]) gHoldUp = [p[kZJHoldUpKey] boolValue];
-    if (p[kZJHoldDownKey]) gHoldDown = [p[kZJHoldDownKey] boolValue];
+    if ([p[kZJEnabledKey] isKindOfClass:[NSNumber class]])
+        gEnabled = [p[kZJEnabledKey] boolValue];
+    if ([p[kZJModeKey] isKindOfClass:[NSNumber class]])
+        gMode = [p[kZJModeKey] integerValue] == 1 ? 1 : 0;
+    if ([p[kZJHoldUpKey] isKindOfClass:[NSNumber class]])
+        gHoldUp = [p[kZJHoldUpKey] boolValue];
+    if ([p[kZJHoldDownKey] isKindOfClass:[NSNumber class]])
+        gHoldDown = [p[kZJHoldDownKey] boolValue];
     if (!gHoldUp && !gHoldDown) { gHoldUp = YES; gHoldDown = YES; }
-    if (p[kZJSecondsKey]) gSeconds = MIN(10.0, MAX(1.0, [p[kZJSecondsKey] doubleValue]));
-    if (p[kZJRepeatKeyKey]) {
+    if ([p[kZJSecondsKey] isKindOfClass:[NSNumber class]])
+        gSeconds = MIN(10.0, MAX(1.0, [p[kZJSecondsKey] doubleValue]));
+    if ([p[kZJRepeatKeyKey] isKindOfClass:[NSNumber class]]) {
         // Legacy 0 was the removed lock key; migrate it to volume up.
         gRepeatKey = [p[kZJRepeatKeyKey] integerValue] == 2 ? 2 : 1;
     }
-    if (p[kZJRepeatCountKey]) gRepeatCount = MIN(10, MAX(2, [p[kZJRepeatCountKey] integerValue]));
+    if ([p[kZJRepeatCountKey] isKindOfClass:[NSNumber class]])
+        gRepeatCount = MIN(10, MAX(2, [p[kZJRepeatCountKey] integerValue]));
     gPressCount = 0;
     NSLog(@"[ZiJiuShenQi] settings enabled=%d mode=%ld hold(up=%d down=%d) seconds=%.1f repeat(key=%ld count=%ld)",
           gEnabled, (long)gMode, gHoldUp, gHoldDown, gSeconds,
@@ -117,38 +123,10 @@ typedef BOOL (*ZJPhysicalButtonIMP)(id, SEL, id);
 static ZJVolumeButtonIMP gOrigVolumeButton = NULL;
 static ZJPhysicalButtonIMP gOrigPhysicalButton = NULL;
 
-static NSTimeInterval ZJReadCooldownMarker(void) {
-    int fd = open(kZJCooldownPath, O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[64] = {0};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    return (NSTimeInterval)atoll(buf);
-}
-
-static void ZJWriteCooldownMarker(void) {
-    int fd = open(kZJCooldownPath, O_CREAT | O_WRONLY | O_TRUNC, 0666);
-    if (fd < 0) return;
-    char buf[32];
-    int len = snprintf(buf, sizeof(buf), "%lld\n", (long long)time(NULL));
-    if (len > 0) {
-        ssize_t written = write(fd, buf, (size_t)len);
-        (void)written;
-    }
-    fchmod(fd, 0666);
-    fsync(fd);
-    close(fd);
-}
-
 static void ZJEnterSafeMode(void) {
     if (gTriggered) return;
     gTriggered = YES;
     NSLog(@"[ZiJiuShenQi] trigger fired (mode=%ld); entering Safe Mode", (long)gMode);
-
-    // Cooldown first: even if everything after this goes wrong, the
-    // next SpringBoard sessions cannot re-trigger for a while.
-    ZJWriteCooldownMarker();
 
     int fd = open(kZJSentinelPath, O_CREAT | O_WRONLY | O_TRUNC, 0666);
     if (fd >= 0) {
@@ -173,46 +151,25 @@ static void ZJEnterSafeMode(void) {
     abort();
 }
 
-// Called after every key state change. The 5 s timer only runs while
-// BOTH keys are held; releasing either key cancels it, and pressing
-// the second key again restarts the full 5 s from that moment.
-static void ZJMaybeArm(void) {
-    if (gArmed || gTriggered) return;
-    if (gUpHeld || gDownHeld) return;
-    if ([NSDate timeIntervalSinceReferenceDate] - gLoadTime <
-        kZJStartupGraceSeconds) return;
-    gArmed = YES;
-    NSLog(@"[ZiJiuShenQi] armed (grace over, all keys released)");
-}
-
 static BOOL ZJHoldComboSatisfied(void) {
     if (gHoldUp && !gUpHeld) return NO;
     if (gHoldDown && !gDownHeld) return NO;
     return YES;
 }
 
+// Called after every key state change. The countdown only runs
+// while the selected combination is held; releasing any selected
+// key cancels it, pressing it again restarts the full duration.
 static void ZJUpdateHoldState(void) {
     if (gTriggered) return;
     NSUInteger generation = ++gHoldGeneration;
-    if (!gEnabled || gMode != 0 || !ZJHoldComboSatisfied()) {
-        ZJMaybeArm();
-        return;
-    }
-    if (!gArmed) {
-        NSLog(@"[ZiJiuShenQi] combo held but not armed yet; ignoring");
-        return;
-    }
-    if ([NSDate timeIntervalSinceReferenceDate] < gCooldownUntil) {
-        NSLog(@"[ZiJiuShenQi] combo held inside cooldown; ignoring");
-        return;
-    }
+    if (!gEnabled || gMode != 0 || !ZJHoldComboSatisfied()) return;
     NSLog(@"[ZiJiuShenQi] combo held; %.1f s countdown started", gSeconds);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(gSeconds * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (generation != gHoldGeneration) return;
         if (!gEnabled || gMode != 0 || !ZJHoldComboSatisfied()) return;
-        if ([NSDate timeIntervalSinceReferenceDate] < gCooldownUntil) return;
         ZJEnterSafeMode();
     });
 }
@@ -226,12 +183,9 @@ static void ZJSettingsChanged(void) {
 // count inside the seconds window triggers. Window expiry resets.
 static void ZJNotePress(long long type) {
     if (!gEnabled || gMode != 1 || gTriggered) return;
-    if (!gArmed) ZJMaybeArm();
-    if (!gArmed) return;
     long long want = gRepeatKey == 2 ? kZJVolumeDownType : kZJVolumeUpType;
     if (type != want) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now < gCooldownUntil) return;
     if (gPressCount == 0 || now - gPressWindowStart > gSeconds) {
         gPressCount = 1;
         gPressWindowStart = now;
@@ -341,7 +295,6 @@ static void ZiJiuShenQiInit(void) {
     @autoreleasepool {
         if (![[NSProcessInfo processInfo].processName
                 isEqualToString:@"SpringBoard"]) return;
-        gLoadTime = [NSDate timeIntervalSinceReferenceDate];
         ZJLoadSettings();
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(), NULL,
@@ -349,40 +302,18 @@ static void ZiJiuShenQiInit(void) {
             (__bridge CFStringRef)kZJChangedNotification, NULL,
             CFNotificationSuspensionBehaviorDeliverImmediately);
 
-        NSTimeInterval lastTrigger = ZJReadCooldownMarker();
-        NSTimeInterval nowEpoch = [[NSDate date] timeIntervalSince1970];
-        if (lastTrigger > 0 && nowEpoch - lastTrigger < kZJCooldownSeconds) {
-            gCooldownUntil = gLoadTime + (kZJCooldownSeconds -
-                                          (nowEpoch - lastTrigger));
-            NSLog(@"[ZiJiuShenQi] inside %.0f s cooldown from last trigger",
-                  kZJCooldownSeconds);
-        }
-
+        // Legacy cooldown marker: feature removed, delete the file
+        // so nothing from older builds lingers.
+        unlink(kZJLegacyCooldownPath);
+        // Stale sentinel: being injected at all means this is not a
+        // Safe Mode session, so a sentinel found now can only be a
+        // leftover Exit Safe Mode failed to delete. Remove it and
+        // install hooks regardless — the old build stayed inert for
+        // the whole session here, which read as "nothing triggers".
         if (access(kZJSentinelPath, F_OK) == 0) {
-            // We should not be injected at all while the sentinel
-            // exists. If we are running anyway (path mismatch between
-            // injector and MobileSafety, stale sentinel Exit failed
-            // to delete), stay inert this session so we cannot
-            // re-trigger, and clear a stale sentinel from our own
-            // trigger so the next respring comes up normal.
-            NSLog(@"[ZiJiuShenQi] sentinel present at load; hooks not installed");
-            if (lastTrigger > 0 && nowEpoch - lastTrigger > 45) {
-                if (unlink(kZJSentinelPath) == 0) {
-                    NSLog(@"[ZiJiuShenQi] removed stale sentinel from own trigger");
-                } else {
-                    NSLog(@"[ZiJiuShenQi] stale sentinel removal failed");
-                }
-            }
-            return;
+            NSLog(@"[ZiJiuShenQi] stale sentinel at load; removing it");
+            unlink(kZJSentinelPath);
         }
-
-        // Arm once the grace period ends if both keys are released;
-        // if a key is still held then, ZJMaybeArm runs on its release.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(kZJStartupGraceSeconds * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            ZJMaybeArm();
-        });
 
         if (ZJInstallHooks()) return;
         // Classes may not be registered yet at injection time; retry a
