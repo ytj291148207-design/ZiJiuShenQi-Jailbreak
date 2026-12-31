@@ -12,9 +12,10 @@
 //   * this build: BOTH volume keys held together for 5.0 s, detected
 //     via SBVolumeControl handleVolumeButtonWithType:down: (primary,
 //     same hook ScrollshotCC uses on device) plus SpringBoard
-//     _handlePhysicalButtonEvent: phase as a second source. State
-//     transitions are idempotent, so both sources firing for the same
-//     press cannot double-count or restart the timer.
+//     _handlePhysicalButtonEvent: phase as a second source. Each
+//     source owns its held slot and only a combined up->down
+//     transition counts as a fresh press, so the sources toggling
+//     out of lockstep cannot double-count or restart the timer.
 //
 // Safe Mode entry uses ElleKit's own mechanism: create the sentinel
 // file /var/mobile/.eksafemode, then exit SpringBoard. On restart the
@@ -66,8 +67,18 @@ static const NSTimeInterval kZJStuckKeySeconds = 12.0;
 static const char *kZJSentinelPath = "/var/mobile/.eksafemode";
 static const char *kZJLegacyCooldownPath = "/var/mobile/.zijiushenqi-cooldown";
 
-static BOOL gUpHeld = NO;
-static BOOL gDownHeld = NO;
+// Per-source held state: the two hook sources do not toggle in
+// lockstep (one can report up/down again while the other still
+// reports the same physical press held). A key counts as held
+// while EITHER source says so, and only a combined up->down
+// transition is a fresh press. With one shared slot, a source
+// toggling mid-press flipped the slot and the next down from the
+// other source counted the same physical press again — device
+// report: repeat set to 5, triggered at 3-4 presses.
+static BOOL gUpHeldVolume = NO, gUpHeldPhysical = NO;
+static BOOL gDownHeldVolume = NO, gDownHeldPhysical = NO;
+static BOOL ZJUpHeld(void) { return gUpHeldVolume || gUpHeldPhysical; }
+static BOOL ZJDownHeld(void) { return gDownHeldVolume || gDownHeldPhysical; }
 // Live settings (defaults = hold vol+ & vol- for 5 s)
 static BOOL gEnabled = YES;
 static NSInteger gMode = 0; // 0=hold, 1=repeat
@@ -77,6 +88,7 @@ static NSInteger gRepeatKey = 1; // 1=up 2=down (legacy 0=lock -> up)
 static NSInteger gRepeatCount = 5;
 static NSInteger gPressCount = 0;
 static NSTimeInterval gPressWindowStart = 0;
+static NSTimeInterval gLastCountedPress = 0;
 static BOOL gTriggered = NO;
 static NSUInteger gHoldGeneration = 0;
 static NSUInteger gUpGeneration = 0;
@@ -113,6 +125,7 @@ static void ZJLoadSettings(void) {
     if ([p[kZJRepeatCountKey] isKindOfClass:[NSNumber class]])
         gRepeatCount = MIN(10, MAX(2, [p[kZJRepeatCountKey] integerValue]));
     gPressCount = 0;
+    gLastCountedPress = 0;
     NSLog(@"[ZiJiuShenQi] settings enabled=%d mode=%ld hold(up=%d down=%d) seconds=%.1f repeat(key=%ld count=%ld)",
           gEnabled, (long)gMode, gHoldUp, gHoldDown, gSeconds,
           (long)gRepeatKey, (long)gRepeatCount);
@@ -152,8 +165,8 @@ static void ZJEnterSafeMode(void) {
 }
 
 static BOOL ZJHoldComboSatisfied(void) {
-    if (gHoldUp && !gUpHeld) return NO;
-    if (gHoldDown && !gDownHeld) return NO;
+    if (gHoldUp && !ZJUpHeld()) return NO;
+    if (gHoldDown && !ZJDownHeld()) return NO;
     return YES;
 }
 
@@ -186,6 +199,12 @@ static void ZJNotePress(long long type) {
     long long want = gRepeatKey == 2 ? kZJVolumeDownType : kZJVolumeUpType;
     if (type != want) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // Belt and braces against duplicate down events for one
+    // physical press: two counted presses cannot be <120 ms apart
+    // (faster than a deliberate repeat press, slower than the
+    // duplicate-event burst from the two hook sources).
+    if (now - gLastCountedPress < 0.12) return;
+    gLastCountedPress = now;
     if (gPressCount == 0 || now - gPressWindowStart > gSeconds) {
         gPressCount = 1;
         gPressWindowStart = now;
@@ -196,33 +215,44 @@ static void ZJNotePress(long long type) {
     if (gPressCount >= gRepeatCount) ZJEnterSafeMode();
 }
 
-// Idempotent transitions: repeat "down" events while a key is held and
-// duplicate events from the second hook source are ignored. A key
-// still marked held after kZJStuckKeySeconds is stuck state (missed
-// release event), not a real hold: clear it so a later single-key
-// press cannot combine with it into a phantom both-keys hold.
-static void ZJKeyStateChanged(long long type, BOOL down) {
-    BOOL *slot = NULL;
+// Per-source transitions, combined verdict: each hook source owns
+// its slot; a key is held while either source says so. Only a
+// combined up->down transition is a fresh press (counted once),
+// and only a combined down->up ends a hold. A source toggling
+// up/down mid-press while the other still reports held therefore
+// cannot recount the same physical press or restart the hold
+// countdown. A key still combined-held after kZJStuckKeySeconds
+// is stuck state (missed release events): clear both slots so a
+// later single-key press cannot combine into a phantom hold.
+typedef enum { ZJSourceVolume, ZJSourcePhysical } ZJKeySource;
+static void ZJKeyStateChanged(long long type, BOOL down, ZJKeySource source) {
+    BOOL *volumeSlot = NULL, *physicalSlot = NULL;
     NSUInteger *generationSlot = NULL;
     if (type == kZJVolumeUpType) {
-        slot = &gUpHeld;
+        volumeSlot = &gUpHeldVolume;
+        physicalSlot = &gUpHeldPhysical;
         generationSlot = &gUpGeneration;
     } else if (type == kZJVolumeDownType) {
-        slot = &gDownHeld;
+        volumeSlot = &gDownHeldVolume;
+        physicalSlot = &gDownHeldPhysical;
         generationSlot = &gDownGeneration;
     } else return;
-    if (*slot == down) return;
-    *slot = down;
-    if (down) ZJNotePress(type);
+    BOOL combinedBefore = *volumeSlot || *physicalSlot;
+    if (source == ZJSourceVolume) *volumeSlot = down;
+    else *physicalSlot = down;
+    BOOL combinedAfter = *volumeSlot || *physicalSlot;
+    if (combinedBefore == combinedAfter) return;
+    if (combinedAfter) ZJNotePress(type);
     NSUInteger generation = ++(*generationSlot);
-    if (down) {
+    if (combinedAfter) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(kZJStuckKeySeconds * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (generation != *generationSlot) return;
-            if (!*slot || gTriggered) return;
+            if (!(*volumeSlot || *physicalSlot) || gTriggered) return;
             NSLog(@"[ZiJiuShenQi] clearing stuck key state for type %lld", type);
-            *slot = NO;
+            *volumeSlot = NO;
+            *physicalSlot = NO;
             ZJUpdateHoldState();
         });
     }
@@ -231,7 +261,7 @@ static void ZJKeyStateChanged(long long type, BOOL down) {
 
 static void ZJVolumeButtonHook(id self, SEL _cmd, long long type, BOOL isDown) {
     if (gOrigVolumeButton) gOrigVolumeButton(self, _cmd, type, isDown);
-    ZJKeyStateChanged(type, isDown);
+    ZJKeyStateChanged(type, isDown, ZJSourceVolume);
 }
 
 static BOOL ZJPhysicalButtonHook(id self, SEL _cmd, id event) {
@@ -251,8 +281,8 @@ static BOOL ZJPhysicalButtonHook(id self, SEL _cmd, id event) {
                 // must not resurrect a released key's held state.
                 NSInteger phase = ((NSInteger (*)(id, SEL))objc_msgSend)(
                     press, sel_registerName("phase"));
-                if (phase == 0) ZJKeyStateChanged(pressType, YES);
-                else if (phase >= 3) ZJKeyStateChanged(pressType, NO);
+                if (phase == 0) ZJKeyStateChanged(pressType, YES, ZJSourcePhysical);
+                else if (phase >= 3) ZJKeyStateChanged(pressType, NO, ZJSourcePhysical);
             }
         }
     } @catch (__unused NSException *e) {}

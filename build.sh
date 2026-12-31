@@ -9,7 +9,7 @@ export LLVM24_ROOT="$ENV/llvmroot/usr"
 export LD_LIBRARY_PATH="$LLVM24_ROOT/lib/x86_64-linux-gnu:$LLVM24_ROOT/lib/llvm-24/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LDID="$THEOS/bin/ldid"
 
-WORK="$(mktemp -d /tmp/zijiu-shenqi.XXXXXX)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/zijiu-shenqi.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 cp -a "$PROJ/ZiJiuShenQi.m" "$PROJ/ZiJiuShenQiPrefs.m" "$PROJ/ZJConfig.h" \
       "$PROJ/ZiJiuShenQi.plist" "$PROJ/Makefile" "$PROJ/control" \
